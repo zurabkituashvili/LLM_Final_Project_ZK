@@ -22,6 +22,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", type=str, default=None, help="Override OPENAI_MODEL.")
     parser.add_argument("--temperature", type=float, default=0.2, help="LLM temperature.")
     parser.add_argument("--max-output-tokens", type=int, default=1800, help="Max output tokens per model call.")
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=6,
+        help="Maximum concurrent LLM calls within each pipeline stage.",
+    )
     parser.add_argument("--mock", action="store_true", help="Run without API calls to test the pipeline.")
     parser.add_argument("--out", type=str, default=None, help="Output run directory.")
     return parser.parse_args()
@@ -60,7 +66,13 @@ def main() -> None:
 
     results = []
     for problem in tqdm(problems, desc="Running debate system"):
-        result = run_problem(problem, config=config, client=client, mock=args.mock)
+        result = run_problem(
+            problem,
+            config=config,
+            client=client,
+            mock=args.mock,
+            max_workers=args.max_workers,
+        )
         results.append(result)
         append_jsonl(predictions_path, result)
 

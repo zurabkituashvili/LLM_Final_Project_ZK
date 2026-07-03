@@ -157,6 +157,11 @@ This checks that the project structure, imports, metrics, and plotting work.
 python -m debate_system.run --mock --limit 2
 ```
 
+to speed things up:
+```
+python -m debate_system.run --limit N --max-workers 3-6
+```
+
 or:
 
 ```bash

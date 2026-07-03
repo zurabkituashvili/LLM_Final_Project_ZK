@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from debate_system.agents import DEFAULT_AGENT_PROFILES, AgentProfile
@@ -23,6 +25,40 @@ from debate_system.role_assignment import assign_roles
 from debate_system.utils import parse_json_object
 
 
+def _run_parallel(
+    tasks: list[tuple[str, Callable[[], Any]]],
+    max_workers: int,
+) -> list[tuple[str, Any]]:
+    """Run independent stage tasks concurrently while preserving input order."""
+    if not tasks:
+        return []
+
+    workers = max(1, min(max_workers, len(tasks)))
+    if workers == 1:
+        return [(key, task()) for key, task in tasks]
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        values = list(executor.map(lambda item: item[1](), tasks))
+    return [(key, value) for (key, _), value in zip(tasks, values)]
+
+
+def _complete_json(
+    client: LLMClient,
+    config: Config,
+    *,
+    system: str,
+    user: str,
+    max_output_tokens: int | None = None,
+) -> dict[str, Any]:
+    raw = client.complete(
+        system=system,
+        user=user,
+        temperature=config.temperature,
+        max_output_tokens=max_output_tokens or config.max_output_tokens,
+    )
+    return parse_json_object(raw)
+
+
 def _mock_solution(problem: dict[str, Any], solution_id: str) -> dict[str, Any]:
     return {
         "solution_id": solution_id,
@@ -42,6 +78,7 @@ def run_problem(
     *,
     mock: bool = False,
     profiles: list[AgentProfile] | None = None,
+    max_workers: int = 6,
 ) -> dict[str, Any]:
     profiles = profiles or DEFAULT_AGENT_PROFILES
 
@@ -108,25 +145,40 @@ def run_problem(
 
     question = problem["question"]
 
-    # Baseline: one direct LLM answer without debate.
-    baseline_raw = client.complete(
-        system=single_baseline_system(),
-        user=single_baseline_user(question),
-        temperature=config.temperature,
-        max_output_tokens=config.max_output_tokens,
-    )
-    single_baseline = parse_json_object(baseline_raw)
-
-    # Stage 0: all four candidate agents self-assess.
-    assessments: dict[str, dict[str, Any]] = {}
-    for profile in profiles:
-        raw = client.complete(
-            system=role_assessment_system(profile),
-            user=role_assessment_user(question),
-            temperature=config.temperature,
-            max_output_tokens=700,
+    # Baseline and Stage 0 are independent, so they can share one network batch.
+    baseline_and_assessment_tasks = [
+        (
+            "single_baseline",
+            lambda: _complete_json(
+                client,
+                config,
+                system=single_baseline_system(),
+                user=single_baseline_user(question),
+            ),
         )
-        assessments[profile.candidate_id] = parse_json_object(raw)
+    ]
+    baseline_and_assessment_tasks.extend(
+        (
+            profile.candidate_id,
+            lambda profile=profile: _complete_json(
+                client,
+                config,
+                system=role_assessment_system(profile),
+                user=role_assessment_user(question),
+                max_output_tokens=700,
+            ),
+        )
+        for profile in profiles
+    )
+
+    baseline_and_assessments = dict(
+        _run_parallel(baseline_and_assessment_tasks, max_workers=max_workers)
+    )
+    single_baseline = baseline_and_assessments["single_baseline"]
+    assessments = {
+        profile.candidate_id: baseline_and_assessments[profile.candidate_id]
+        for profile in profiles
+    }
 
     # Stage 0.5: deterministic role assignment.
     assignment = assign_roles(profiles, assessments)
@@ -134,39 +186,53 @@ def run_problem(
     judge_profile: AgentProfile = assignment["judge"]
 
     # Stage 1: independent solutions.
-    initial_solutions: list[dict[str, Any]] = []
-    for solver_id, profile in solver_profiles.items():
-        raw = client.complete(
-            system=solver_system(profile, solver_id),
-            user=solver_user(question, solver_id),
-            temperature=config.temperature,
-            max_output_tokens=config.max_output_tokens,
+    initial_solution_tasks = [
+        (
+            solver_id,
+            lambda solver_id=solver_id, profile=profile: _complete_json(
+                client,
+                config,
+                system=solver_system(profile, solver_id),
+                user=solver_user(question, solver_id),
+            ),
         )
-        parsed = parse_json_object(raw)
+        for solver_id, profile in solver_profiles.items()
+    ]
+    initial_solutions = []
+    for solver_id, parsed in _run_parallel(initial_solution_tasks, max_workers=max_workers):
         parsed.setdefault("solution_id", solver_id)
         initial_solutions.append(parsed)
 
     # Stage 2: each solver reviews the other two.
-    peer_reviews: list[dict[str, Any]] = []
+    peer_review_tasks = []
     for reviewer_id, profile in solver_profiles.items():
         for peer_solution in initial_solutions:
             if peer_solution.get("solution_id") == reviewer_id:
                 continue
-            raw = client.complete(
-                system=review_system(profile, reviewer_id),
-                user=review_user(question, reviewer_id, peer_solution),
-                temperature=config.temperature,
-                max_output_tokens=config.max_output_tokens,
+            solution_id = peer_solution.get("solution_id", "unknown")
+            peer_review_tasks.append(
+                (
+                    f"{reviewer_id}->{solution_id}",
+                    lambda reviewer_id=reviewer_id,
+                    profile=profile,
+                    peer_solution=peer_solution: _complete_json(
+                        client,
+                        config,
+                        system=review_system(profile, reviewer_id),
+                        user=review_user(question, reviewer_id, peer_solution),
+                    ),
+                )
             )
-            parsed = parse_json_object(raw)
-            parsed.setdefault("reviewer_id", reviewer_id)
-            parsed.setdefault(
-                "solution_id", peer_solution.get("solution_id", "unknown")
-            )
-            peer_reviews.append(parsed)
+
+    peer_reviews = []
+    for review_key, parsed in _run_parallel(peer_review_tasks, max_workers=max_workers):
+        reviewer_id, solution_id = review_key.split("->", maxsplit=1)
+        parsed.setdefault("reviewer_id", reviewer_id)
+        parsed.setdefault("solution_id", solution_id)
+        peer_reviews.append(parsed)
 
     # Stage 3: each solver refines based on two peer reviews.
-    refined_solutions: list[dict[str, Any]] = []
+    refinement_tasks = []
     for solver_id, profile in solver_profiles.items():
         own_solution = next(
             sol for sol in initial_solutions if sol.get("solution_id") == solver_id
@@ -174,13 +240,25 @@ def run_problem(
         reviews_for_solver = [
             review for review in peer_reviews if review.get("solution_id") == solver_id
         ]
-        raw = client.complete(
-            system=refinement_system(profile, solver_id),
-            user=refinement_user(question, solver_id, own_solution, reviews_for_solver),
-            temperature=config.temperature,
-            max_output_tokens=config.max_output_tokens,
+        refinement_tasks.append(
+            (
+                solver_id,
+                lambda solver_id=solver_id,
+                profile=profile,
+                own_solution=own_solution,
+                reviews_for_solver=reviews_for_solver: _complete_json(
+                    client,
+                    config,
+                    system=refinement_system(profile, solver_id),
+                    user=refinement_user(
+                        question, solver_id, own_solution, reviews_for_solver
+                    ),
+                ),
+            )
         )
-        parsed = parse_json_object(raw)
+
+    refined_solutions = []
+    for solver_id, parsed in _run_parallel(refinement_tasks, max_workers=max_workers):
         parsed.setdefault("solution_id", solver_id)
         refined_solutions.append(parsed)
 
